@@ -500,12 +500,22 @@ pub fn paged_attention_batch_decode_via_prefill_hd256_into(
     Ok(())
 }
 
-/// Gated full attention over one prompt chunk at head dim 256, the Qwen3.5
+/// The dense queries of a single-prompt HD256 prefill.
+#[derive(Clone, Copy)]
+pub enum Hd256Prefill<'a> {
+    /// Run dense attention for the whole chunk using the caller's plan.
+    Dense(&'a PrefillPagedPlan),
+    /// Append K/V for the whole chunk and compute dense output for the first `rows` queries.
+    /// `pages` must contain exactly `(start_pos + seq_len).div_ceil(page_size)` entries.
+    /// The caller fills the remaining output rows.
+    DensePrefix { pages: &'a [i32], rows: usize },
+}
+
+/// Gated attention over one prompt chunk at head dim 256, the Qwen3.5
 /// shape: `q_full` holds `[q | gate]` per head, `k` and `v` the projections.
 /// `(1 + w)` q/k norm and partial RoPE from `start_pos`, K/V written into the
-/// pool at `layer` over the plan's pages, causal FlashInfer prefill, then the
-/// sigmoid of the gate half on `output`. `q_prepped` keeps the normed and
-/// rotated Q.
+/// pool at `layer` for every input row, causal FlashInfer prefill and the
+/// sigmoid gate for the dense prefix. `q_prepped` keeps the normed and rotated Q.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_prefill_hd256_into(
     ctx: &DeviceContext,
@@ -519,7 +529,7 @@ pub fn attention_prefill_hd256_into(
     kv_buffer: &CudaSlice<bf16>,
     layout: &PagedKvLayout,
     layer: usize,
-    plan: &PrefillPagedPlan,
+    prefill: Hd256Prefill<'_>,
     start_pos: usize,
     rotary_dim: usize,
     rms_eps: f32,
@@ -548,21 +558,14 @@ pub fn attention_prefill_hd256_into(
     );
     let seq_len = q_full.seq_len;
     anyhow::ensure!(
-        [
-            k.seq_len,
-            v.seq_len,
-            q_prepped.seq_len,
-            output.seq_len,
-            plan.total_tokens
-        ]
-        .iter()
-        .all(|&rows| rows == seq_len),
-        "hd256 prefill rows: q_full {seq_len} k {} v {} q {} output {} plan {}",
+        [k.seq_len, v.seq_len, q_prepped.seq_len, output.seq_len]
+            .iter()
+            .all(|&rows| rows == seq_len),
+        "hd256 prefill rows: q_full {seq_len} k {} v {} q {} output {}",
         k.seq_len,
         v.seq_len,
         q_prepped.seq_len,
-        output.seq_len,
-        plan.total_tokens
+        output.seq_len
     );
     q_full.checked_extent("hd256 prefill q_full")?;
     k.checked_extent("hd256 prefill k")?;
@@ -584,17 +587,66 @@ pub fn attention_prefill_hd256_into(
         num_kv_heads,
         false,
     )?;
-    anyhow::ensure!(
-        plan.max_page_index < num_pages,
-        "hd256 prefill plan references page {} but the pool holds {num_pages} pages; the kernels \
-         compute addresses from page ids with no device-side bounds check",
-        plan.max_page_index
-    );
-    anyhow::ensure!(
-        plan.max_last_page_len <= page_size,
-        "hd256 prefill plan last page length {} exceeds page_size {page_size}",
-        plan.max_last_page_len
-    );
+    let prefix_plan;
+    let append_pages;
+    let (dense, pages) = match prefill {
+        Hd256Prefill::Dense(plan) => {
+            anyhow::ensure!(
+                plan.total_tokens == seq_len,
+                "hd256 prefill plan has {} rows for a {seq_len}-row chunk",
+                plan.total_tokens
+            );
+            anyhow::ensure!(
+                plan.max_page_index < num_pages && plan.max_last_page_len <= page_size,
+                "hd256 prefill plan: maximum page {} with last-page length {} for {num_pages} pages of {page_size} tokens",
+                plan.max_page_index,
+                plan.max_last_page_len
+            );
+            (Some(plan), &plan.page_indices_d)
+        }
+        Hd256Prefill::DensePrefix { pages, rows } => {
+            let end = start_pos
+                .checked_add(seq_len)
+                .context("hd256 prefill end")?;
+            crate::ops::checked_i32(end, "hd256 prefill end")?;
+            anyhow::ensure!(
+                seq_len != 0 && rows <= seq_len && pages.len() == end.div_ceil(layout.page_size),
+                "hd256 prefill: {rows} dense rows in a {seq_len}-row chunk at {start_pos}, {} pages",
+                pages.len()
+            );
+
+            anyhow::ensure!(
+                pages.iter().all(|p| (0..num_pages).contains(p)),
+                "hd256 prefill page id outside the K/V pool range 0..{num_pages}"
+            );
+
+            let dense_end = start_pos + rows;
+            prefix_plan = if rows > 0 {
+                Some(PrefillPagedPlan::new_with_cta_tile_q(
+                    ctx,
+                    &pages[..dense_end.div_ceil(layout.page_size)],
+                    (dense_end - 1) % layout.page_size + 1,
+                    start_pos,
+                    rows,
+                    num_q_heads,
+                    num_kv_heads,
+                    head_dim,
+                    0,
+                )?)
+            } else {
+                None
+            };
+
+            let page_ids = match &prefix_plan {
+                Some(plan) if plan.page_indices_d.len() == pages.len() => &plan.page_indices_d,
+                _ => {
+                    append_pages = ctx.stream.clone_htod(pages)?;
+                    &append_pages
+                }
+            };
+            (prefix_plan.as_ref(), page_ids)
+        }
+    };
     let start_pos_d: CudaSlice<i32> = ctx.stream.clone_htod(&[crate::ops::checked_i32(
         start_pos,
         "hd256 prefill start_pos",
@@ -611,16 +663,7 @@ pub fn attention_prefill_hd256_into(
     let (qp_ptr, _gqp) = q_prepped.data.device_ptr_mut(&ctx.stream);
     let (buf_ptr, _gbuf) = kv_buffer.device_ptr(&ctx.stream);
     let (sp_ptr, _gsp) = start_pos_d.device_ptr(&ctx.stream);
-    let (out_ptr, _go) = output.data.device_ptr_mut(&ctx.stream);
-    let (pi_ptr, _gpi) = plan.page_indices_d.device_ptr(&ctx.stream);
-    let (pip_ptr, _gpip) = plan.page_indptr_d.device_ptr(&ctx.stream);
-    let (lpl_ptr, _glpl) = plan.last_page_len_d.device_ptr(&ctx.stream);
-    let (qi_ptr, _gqi) = plan.q_indptr_d.device_ptr(&ctx.stream);
-    let (ri_ptr, _gri) = plan.request_indices_d.device_ptr(&ctx.stream);
-    let (qti_ptr, _gqti) = plan.qo_tile_indices_d.device_ptr(&ctx.stream);
-    let (kti_ptr, _gkti) = plan.kv_tile_indices_d.device_ptr(&ctx.stream);
-    let (kcs_ptr, _gkcs) = plan.kv_chunk_size_d.device_ptr(&ctx.stream);
-    let (tnr_ptr, _gtnr) = plan.total_num_rows_d.device_ptr(&ctx.stream);
+    let (pages_ptr, _gpages) = pages.device_ptr(&ctx.stream);
     let stream = crate::tensor::active_cu_stream(ctx);
 
     unsafe {
@@ -636,7 +679,7 @@ pub fn attention_prefill_hd256_into(
             buf_ptr as *mut ffi::Half,
             k_offset,
             v_offset,
-            pi_ptr as *const i32,
+            pages_ptr as *const i32,
             num_q_heads as i32,
             num_kv_heads as i32,
             seq_len as i32,
@@ -648,6 +691,20 @@ pub fn attention_prefill_hd256_into(
             stream,
         );
     }
+    let Some(plan) = dense else {
+        return Ok(());
+    };
+    let dense_rows = plan.total_tokens;
+    let (out_ptr, _go) = output.data.device_ptr_mut(&ctx.stream);
+    let (pi_ptr, _gpi) = plan.page_indices_d.device_ptr(&ctx.stream);
+    let (pip_ptr, _gpip) = plan.page_indptr_d.device_ptr(&ctx.stream);
+    let (lpl_ptr, _glpl) = plan.last_page_len_d.device_ptr(&ctx.stream);
+    let (qi_ptr, _gqi) = plan.q_indptr_d.device_ptr(&ctx.stream);
+    let (ri_ptr, _gri) = plan.request_indices_d.device_ptr(&ctx.stream);
+    let (qti_ptr, _gqti) = plan.qo_tile_indices_d.device_ptr(&ctx.stream);
+    let (kti_ptr, _gkti) = plan.kv_tile_indices_d.device_ptr(&ctx.stream);
+    let (kcs_ptr, _gkcs) = plan.kv_chunk_size_d.device_ptr(&ctx.stream);
+    let (tnr_ptr, _gtnr) = plan.total_num_rows_d.device_ptr(&ctx.stream);
     let result = unsafe {
         ffi::batch_prefill_paged_cuda_hd256(
             qp_ptr as *const ffi::Half,
@@ -668,7 +725,7 @@ pub fn attention_prefill_hd256_into(
             num_kv_heads as i32,
             head_dim as i32,
             layout.page_size as i32,
-            seq_len as i32,
+            dense_rows as i32,
             plan.batch_size(),
             plan.num_tiles,
             stride_page,
@@ -678,7 +735,7 @@ pub fn attention_prefill_hd256_into(
     };
     if result != 0 {
         anyhow::bail!(
-            "batch_prefill_paged_cuda_hd256 failed for layer {layer}, seq_len={seq_len}, tiles={}, \
+            "batch_prefill_paged_cuda_hd256 failed for layer {layer}, rows={dense_rows}, tiles={}, \
              qo_heads={num_q_heads}, kv_heads={num_kv_heads}: {result}{}",
             plan.num_tiles,
             crate::ops::ffi_exception_message(result)
@@ -689,7 +746,7 @@ pub fn attention_prefill_hd256_into(
             qf_ptr as *const ffi::Half,
             out_ptr as *mut ffi::Half,
             num_q_heads as i32,
-            seq_len as i32,
+            dense_rows as i32,
             stream,
         );
     }
@@ -998,7 +1055,7 @@ pub fn conv1d_prefill_batch_into(
     ctx: &DeviceContext,
     x_seq: &HiddenStates,
     conv_weight: &DeviceVec,
-    conv_state: &mut DeviceVec,
+    conv_state: &mut impl DevicePtrMut<bf16>,
     out_seq: &mut HiddenStates,
     kernel_size: usize,
 ) {
@@ -1006,11 +1063,11 @@ pub fn conv1d_prefill_batch_into(
     assert_eq!(out_seq.hidden_dim, num_channels);
     assert_eq!(out_seq.seq_len, x_seq.seq_len);
     assert_eq!(conv_weight.len, num_channels * kernel_size);
-    assert_eq!(conv_state.len, num_channels * (kernel_size - 1));
+    assert_eq!(conv_state.len(), num_channels * (kernel_size - 1));
 
     let (x_ptr, _gx) = x_seq.data.device_ptr(&ctx.stream);
     let (w_ptr, _gw) = conv_weight.data.device_ptr(&ctx.stream);
-    let (s_ptr, _gs) = conv_state.data.device_ptr_mut(&ctx.stream);
+    let (s_ptr, _gs) = conv_state.device_ptr_mut(&ctx.stream);
     let (o_ptr, _go) = out_seq.data.device_ptr_mut(&ctx.stream);
 
     unsafe {
@@ -1027,12 +1084,15 @@ pub fn conv1d_prefill_batch_into(
     }
 }
 
-/// Scratch buffers for one chunk-wise GDR prefill call.
+/// Scratch buffers for chunk-wise GDR prefill.
 ///
 /// The chunk-wise path is a multi-stage pipeline rather than one opaque kernel
-/// launch, so its intermediates are explicit and pre-allocated: one scratch per
-/// pass length, batch size 1, forward only, chunk size 64.
+/// launch, so its intermediates are explicit and pre-allocated up to
+/// `max_seq_len` tokens (batch size 1, forward only, chunk size 64). Call
+/// [`Self::set_seq_len`] before each pass to reshape the logical token extent
+/// in place without reallocating device memory.
 pub struct GdrChunkwiseScratch35 {
+    max_seq_len: usize,
     /// Chunk-local cumulative gate, fp32: [seq_len, num_value_heads]
     g_cumsum: CudaSlice<f32>,
     /// Beta values, fp32: [seq_len, num_value_heads]
@@ -1071,6 +1131,7 @@ impl GdrChunkwiseScratch35 {
         value_dim: usize,
         seq_len: usize,
     ) -> Result<Self> {
+        anyhow::ensure!(seq_len > 0, "GdrChunkwiseScratch35 requires seq_len > 0");
         let kv_hidden_dim = num_value_heads * key_dim;
         let vv_hidden_dim = num_value_heads * value_dim;
         let num_chunks = seq_len.div_ceil(Self::CHUNK_SIZE);
@@ -1097,6 +1158,7 @@ impl GdrChunkwiseScratch35 {
             .map_err(|e| anyhow::anyhow!("Alloc chunk_state failed: {}", e))?;
 
         Ok(Self {
+            max_seq_len: seq_len,
             g_cumsum,
             beta,
             q_expanded: HiddenStates::zeros(ctx, kv_hidden_dim, seq_len)?,
@@ -1109,6 +1171,28 @@ impl GdrChunkwiseScratch35 {
             v_new: HiddenStates::zeros(ctx, vv_hidden_dim, seq_len)?,
             chunk_state,
         })
+    }
+
+    /// Reshape the logical token extent of this scratch for a chunk of `seq_len`
+    /// tokens without reallocating device buffers.
+    ///
+    /// `a_inv` is zero-initialized at allocation and `solve_tril` only writes
+    /// the lower-triangular 16x16 blocks of each 64-token tile (`row % 64` is
+    /// independent of `seq_len`), so the strictly upper-triangular blocks remain
+    /// zero across reused passes of any length up to `max_seq_len`.
+    pub fn set_seq_len(&mut self, seq_len: usize) -> Result<()> {
+        anyhow::ensure!(
+            seq_len > 0 && seq_len <= self.max_seq_len,
+            "GDR scratch seq_len {seq_len} out of range 1..={}",
+            self.max_seq_len
+        );
+        self.q_expanded.seq_len = seq_len;
+        self.k_expanded.seq_len = seq_len;
+        self.v_raw.seq_len = seq_len;
+        self.w.seq_len = seq_len;
+        self.u.seq_len = seq_len;
+        self.v_new.seq_len = seq_len;
+        Ok(())
     }
 
     pub fn num_chunks(seq_len: usize) -> usize {
@@ -1280,7 +1364,7 @@ fn gated_delta_rule_prefill_chunk_state_stage_into(
     w: &HiddenStates,
     u: &HiddenStates,
     g_cumsum: &CudaSlice<f32>,
-    state: &mut CudaSlice<f32>,
+    state: &mut impl DevicePtrMut<f32>,
     chunk_state: &mut CudaSlice<f32>,
     v_new: &mut HiddenStates,
     num_value_heads: usize,
@@ -1374,8 +1458,9 @@ fn gated_delta_rule_prefill_chunk_o_stage_into(
 /// state and updated in place. The head dims must be the baked-in ones
 /// ([`GDN_AOT_KEY_HEAD_DIM`], [`GDN_AOT_VALUE_HEAD_DIM`]); head counts are runtime
 /// arguments, and a key head serves the contiguous group of value heads
-/// `num_value_heads / num_key_heads` wide. The scratch must have been sized for
-/// exactly `qkv.seq_len` tokens.
+/// `num_value_heads / num_key_heads` wide. The scratch must have backing
+/// capacity for at least `qkv.seq_len` tokens and have its logical extent set
+/// to `qkv.seq_len` via [`GdrChunkwiseScratch35::set_seq_len`].
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_prefill_chunkwise_into(
     ctx: &DeviceContext,
@@ -1384,7 +1469,7 @@ pub fn gated_delta_rule_prefill_chunkwise_into(
     a_proj: &HiddenStates,
     dt_bias: &DeviceVec,
     a_log: &CudaSlice<f32>,
-    state: &mut CudaSlice<f32>,
+    state: &mut impl DevicePtrMut<f32>,
     scratch: &mut GdrChunkwiseScratch35,
     output: &mut HiddenStates,
     num_key_heads: usize,
@@ -1392,6 +1477,7 @@ pub fn gated_delta_rule_prefill_chunkwise_into(
     key_dim: usize,
     val_dim: usize,
 ) -> Result<()> {
+    assert_eq!(state.len(), num_value_heads * key_dim * val_dim);
     assert_eq!(scratch.q_expanded.seq_len, qkv.seq_len);
     assert_eq!(scratch.k_expanded.seq_len, qkv.seq_len);
     assert_eq!(scratch.v_raw.seq_len, qkv.seq_len);
@@ -1404,17 +1490,27 @@ pub fn gated_delta_rule_prefill_chunkwise_into(
     assert_eq!(scratch.w.hidden_dim, num_value_heads * key_dim);
     assert_eq!(scratch.u.hidden_dim, num_value_heads * val_dim);
     assert_eq!(scratch.v_new.hidden_dim, num_value_heads * val_dim);
+    scratch
+        .q_expanded
+        .checked_extent("GDR scratch q_expanded")?;
+    scratch
+        .k_expanded
+        .checked_extent("GDR scratch k_expanded")?;
+    scratch.v_raw.checked_extent("GDR scratch v_raw")?;
+    scratch.w.checked_extent("GDR scratch w")?;
+    scratch.u.checked_extent("GDR scratch u")?;
+    scratch.v_new.checked_extent("GDR scratch v_new")?;
 
     let expected_gate_len = qkv.seq_len * num_value_heads;
     let expected_chunk_a_len = qkv.seq_len * num_value_heads * GdrChunkwiseScratch35::CHUNK_SIZE;
     let expected_chunk_ai_len = expected_chunk_a_len;
     let expected_chunk_state_len =
         GdrChunkwiseScratch35::num_chunks(qkv.seq_len) * num_value_heads * val_dim * key_dim;
-    assert_eq!(scratch.g_cumsum.len(), expected_gate_len);
-    assert_eq!(scratch.beta.len(), expected_gate_len);
-    assert_eq!(scratch.a_tril.len(), expected_chunk_a_len);
-    assert_eq!(scratch.a_inv.len(), expected_chunk_ai_len);
-    assert_eq!(scratch.chunk_state.len(), expected_chunk_state_len);
+    assert!(scratch.g_cumsum.len() >= expected_gate_len);
+    assert!(scratch.beta.len() >= expected_gate_len);
+    assert!(scratch.a_tril.len() >= expected_chunk_a_len);
+    assert!(scratch.a_inv.len() >= expected_chunk_ai_len);
+    assert!(scratch.chunk_state.len() >= expected_chunk_state_len);
 
     gated_delta_rule_prefill_chunk_prepare_into(
         ctx,

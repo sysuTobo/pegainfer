@@ -44,10 +44,10 @@ cap no request can fit). The only estimate left is `GLM52_GRAPH_RESERVE_GIB`
 (default 3) for lazy graph instantiation + runtime workspaces. One page is
 the reserved **padding page**: padding rows and graph pre-capture write
 there, nobody reads it meaningfully (Kimi's benign-garbage argument). The
-`cap+1` (not `cap`) in the floors keeps max-shape requests
+`cap+1` (not `cap`) in the floors keeps max-shape multi-token requests
 (`prompt + max_tokens = cap + 1`) admissible including the dangling-token
 page — a toxic-review finding; the naive `ceil(cap/64)` variant silently
-degraded max-shape concurrency.
+degraded max-shape concurrency. A one-token completion draws one page less.
 
 Measured on GB300 (EP4, 16K cap): the fill lands ~1.35-1.44M pool tokens per
 rank (2.6x the old 32-slot nominal), and admission's lifetime reservation
@@ -75,9 +75,12 @@ contents-change-pointers-don't contract as before.
 
 ### Admission: full-lifetime reservation
 
-`lifetime_blocks = ceil((prompt + max_tokens)/64)` — one token more than the
-last written position, because kvbm appends the final generated token and
-provisions its page (the dangling-token off-by-one Kimi probed empirically).
+`lifetime_blocks` is the pool's shared rule (`pegainfer_kv_store::lifetime_blocks`):
+`ceil((prompt + max_tokens)/64)` for multi-token completions and
+`ceil(prompt/64)` for one-token ones — those finish after prefill, so kvbm
+never provisions the dangling final-token page. A multi-token request can
+draw one page past its last written position (the dangling-token off-by-one
+Kimi probed empirically).
 `admission_target` picks the least-loaded rank among those with a free slot
 AND `Σ active lifetimes + new ≤ pool usable`; no rank fits → the request
 stays queued (never mid-decode starvation, never a livelock — an empty rank

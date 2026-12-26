@@ -38,9 +38,12 @@ use vllm_text::backend::hf::HfOverrides;
 
 use crate::engine::LaunchedEngine;
 
+mod admission;
 mod bridge;
 mod history;
+mod http;
 mod lora;
+mod qwen3_thinking;
 mod reasoning_effort;
 mod request_contract;
 pub use request_contract::greedy_text_routes;
@@ -288,22 +291,35 @@ where
     let input_listener_fd = UnixListener::bind(namespace.join("input.sock"))?.into_raw_fd();
     let output_listener_fd = UnixListener::bind(namespace.join("output.sock"))?.into_raw_fd();
 
+    let health_slot = http::new_health_slot();
+    let metrics_slot = http::new_metrics_slot();
+    let admission = admission::Admission::for_engine_count(engine_count);
+
     // The HTTP server runs concurrently with the engine load: vllm-server
     // spends ~1s loading the tokenizer and chat templates before it waits for
     // an engine to register, so neither waits on the other. This task attaches
     // the bridge once the engine resolves and runs it to completion; on engine
     // failure it cancels the server so the error surfaces instead of hanging
     // in the registration wait.
-    let server_shutdown = shutdown.child_token();
-    // The bridge outlives the server: the server drains its requests on
-    // shutdown and fails if the engine disconnects first, so the bridge stops
-    // only once the server returns.
+    // The signal token only starts the frontend drain; the server token stays
+    // alive until the drain finishes so the listener keeps answering /ready
+    // 503 and refuses new work while in-flight requests complete.
+    let server_shutdown = CancellationToken::new();
+    // Keep the bridge token independent of `server_shutdown`: disconnecting the
+    // bridge's ZMQ sockets while `vllm_server` is still finishing its own
+    // shutdown causes `vllm_server` to report a spurious engine-death error.
+    // The bridge is cancelled after `vllm_server` returns (or immediately on an
+    // engine-side failure).
     let bridge_shutdown = CancellationToken::new();
     let engine_task = tokio::spawn({
+        let shutdown = shutdown.clone();
         let server_shutdown = server_shutdown.clone();
         let bridge_shutdown = bridge_shutdown.clone();
         let input_address = input_address.clone();
         let output_address = output_address.clone();
+        let health_slot = health_slot.clone();
+        let metrics_slot = metrics_slot.clone();
+        let admission = admission.clone();
         async move {
             let launched = match engine.await {
                 Ok(launched) => launched,
@@ -328,6 +344,16 @@ where
                     }
                     let servable_limit = handle.servable_len().map(|cap| max_model_len.min(cap));
                     let max_model_len = servable_limit.unwrap_or(max_model_len);
+                    let partition_metrics: Vec<_> = (0..engine_count)
+                        .filter_map(|engine_index| {
+                            handle
+                                .metrics_watch_for(engine_index)
+                                .map(http::PartitionMetrics::Watch)
+                        })
+                        .collect();
+                    if partition_metrics.len() == engine_count {
+                        http::publish_metrics(&metrics_slot, partition_metrics);
+                    }
                     for engine_index in 0..engine_count {
                         let bridge = LocalEngineBridge {
                             input_address: input_address.clone(),
@@ -337,6 +363,7 @@ where
                             engine_index: engine_index as u32,
                             data_parallel_size,
                             metrics_watch: handle.metrics_watch_for(engine_index),
+                            admission: admission.clone(),
                         };
                         let shutdown = bridge_shutdown.clone();
                         bridges.spawn(async move { (engine_index, bridge.run(shutdown).await) });
@@ -352,6 +379,18 @@ where
                              exposes {actual_schedulers} schedulers"
                         );
                     }
+                    let readers: Vec<_> = engine
+                        .metrics_readers()
+                        .into_iter()
+                        .map(http::PartitionMetrics::Stepped)
+                        .collect();
+                    if !readers.is_empty() {
+                        http::publish_metrics(&metrics_slot, readers);
+                    }
+                    let healths = engine.healths();
+                    if !healths.is_empty() {
+                        http::publish_health(&health_slot, healths);
+                    }
                     let info = engine.info;
                     let servable_limit = info.servable_len.map(|cap| max_model_len.min(cap));
                     let max_model_len = servable_limit.unwrap_or(max_model_len);
@@ -362,9 +401,11 @@ where
                             output_address: output_address.clone(),
                             scheduler: scheduler.handle,
                             kv_capacity: info.kv_capacity,
+                            max_num_seqs: info.max_num_seqs,
                             max_model_len,
                             engine_index: engine_index as u32,
                             data_parallel_size,
+                            admission: admission.clone(),
                         };
                         let shutdown = bridge_shutdown.clone();
                         bridges.spawn(async move { (engine_index, bridge.run(shutdown).await) });
@@ -376,6 +417,17 @@ where
             while let Some(joined) = bridges.join_next().await {
                 match joined {
                     Ok((_, Ok(()))) if bridge_shutdown.is_cancelled() => {}
+                    // Once graceful shutdown has finished draining and cancelled
+                    // `server_shutdown`, `vllm_server` is tearing down its ZMQ
+                    // listeners; a transport error in that window before
+                    // `bridge_shutdown` cancels is expected teardown.
+                    Ok((engine_index, Err(error)))
+                        if shutdown.is_cancelled() && server_shutdown.is_cancelled() =>
+                    {
+                        warn!(
+                            "local vLLM engine {engine_index} bridge exited during server teardown: {error:#}"
+                        );
+                    }
                     Ok((engine_index, Ok(()))) => {
                         bridge_error = Some(anyhow::anyhow!(
                             "local vLLM engine {engine_index} bridge exited unexpectedly"
@@ -397,7 +449,16 @@ where
                     }
                 }
             }
-            if bridge_error.is_some() {
+            if let Some(error) = &bridge_error {
+                let healths = health_slot.read().expect("health slot poisoned").clone();
+                if let Some(healths) = healths {
+                    for health in &healths {
+                        health.mark_failed(format!("{error:#}"));
+                    }
+                    // Keep the listener up long enough for /health to report
+                    // 503 before the process winds down.
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
                 server_shutdown.cancel();
                 bridge_shutdown.cancel();
                 // Let the other bridges abort their requests and flush their output.
@@ -426,9 +487,11 @@ where
     // The two request-shaping layers read the served checkpoint's template and
     // tokenizer, loaded once here; the server loads its own afterwards and
     // reports its own error if the model is genuinely broken.
+    let chat_template = qwen3_thinking::chat_template(&model_id).await;
     let backends = match load_model_backends(
         &model_id,
         LoadModelBackendsOptions {
+            chat_template: chat_template.clone(),
             language_model_only: true,
             ..Default::default()
         },
@@ -443,6 +506,34 @@ where
     };
     let effort_aliases = reasoning_effort::probe_effort_aliases(&model_id, backends.as_ref());
     let boundary = backends.map(|b| Arc::new(history::Boundary::new(&b)));
+    let prefill_thinking = chat_template.is_some();
+
+    // Compose the caller's router extension (e.g. LoRA) underneath the
+    // health/ready/metrics routes and the admission gate. The request-shaping
+    // layers stay outermost so the boundary sees the rendered template.
+    let extension = {
+        let health_slot = health_slot.clone();
+        let metrics_slot = metrics_slot.clone();
+        let admission = admission.clone();
+        move |router: Router| {
+            let router = reasoning_effort::normalize_chat_requests(
+                history::mark_history(extend_router(router), boundary, prefill_thinking),
+                effort_aliases,
+            );
+            http::routes(health_slot.clone(), metrics_slot, admission, router)
+        }
+    };
+    http::start_watchdog(
+        health_slot.clone(),
+        admission.clone(),
+        server_shutdown.clone(),
+    );
+    http::drain_on_shutdown(
+        shutdown.clone(),
+        health_slot.clone(),
+        admission.clone(),
+        server_shutdown.clone(),
+    );
 
     let config = Config {
         transport_mode: TransportMode::Bootstrapped {
@@ -474,7 +565,7 @@ where
         tool_strict_level: None,
         structured_outputs_backend: StructuredOutputBackend::default(),
         renderer: RendererSelection::default(),
-        chat_template: None,
+        chat_template,
         default_chat_template_kwargs: None,
         reasoning_effort_map: HashMap::new(),
         // As in Python vLLM, a request that brings its own template is refused.
@@ -514,22 +605,16 @@ where
         keep_alive_on_engine_death: false,
         grpc_listener_mode: None,
         manages_engine: false,
-        shutdown_timeout: Duration::from_secs(10),
+        // The frontend drain owns the 30s budget: 22s of request drain plus a
+        // 2s health window leave this 5s force-stop inside it.
+        shutdown_timeout: Duration::from_secs(5),
         stream_interval: NonZeroU32::MIN,
         keep_alive_timeout: DEFAULT_KEEP_ALIVE_TIMEOUT,
         profiler: None,
         tls: None,
     };
 
-    let result = vllm_server::serve_with_router_extension(config, server_shutdown, move |router| {
-        // Effort normalization is outermost so the boundary measures the
-        // template under the value the route will render with.
-        reasoning_effort::normalize_chat_requests(
-            history::mark_history(extend_router(router), boundary),
-            effort_aliases,
-        )
-    })
-    .await;
+    let result = vllm_server::serve_with_router_extension(config, server_shutdown, extension).await;
     // Stop the bridge (no-op if the caller's shutdown already cancelled it),
     // then collect the engine task. If the server failed while the engine is
     // still loading, the uncancellable blocking load must finish first.
@@ -578,22 +663,38 @@ fn resolve_max_model_len(model_path: &Path, max_model_len: Option<u32>) -> u32 {
     })
 }
 
-/// Cancel `token` on the first CTRL+C. Installing the handler replaces the
-/// default SIGINT kill behavior — only call this once whatever the token
+/// Cancel `token` on the first SIGINT or SIGTERM. Installing the handlers
+/// replaces the default kill behavior — only call this once whatever the token
 /// guards can actually wind down (e.g. after an uncancellable blocking engine
-/// load has finished), otherwise CTRL+C turns into a no-op wait.
-pub fn cancel_token_on_ctrl_c(token: &CancellationToken) {
+/// load has finished), otherwise the signal turns into a no-op wait.
+pub fn cancel_token_on_signal(token: &CancellationToken) {
     let shutdown = token.clone();
     tokio::spawn(async move {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            warn!("failed to install CTRL+C handler: {error}");
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::SignalKind;
+            use tokio::signal::unix::signal;
+            let mut interrupt =
+                signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
+            let mut terminate =
+                signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Err(error) = tokio::signal::ctrl_c().await {
+                warn!("failed to install CTRL+C handler: {error}");
+            }
         }
         shutdown.cancel();
     });
 }
 
-pub fn shutdown_token_from_ctrl_c() -> CancellationToken {
+pub fn shutdown_token_from_signals() -> CancellationToken {
     let token = CancellationToken::new();
-    cancel_token_on_ctrl_c(&token);
+    cancel_token_on_signal(&token);
     token
 }

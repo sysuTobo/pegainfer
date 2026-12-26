@@ -23,7 +23,6 @@ use log::debug;
 use pegainfer_core::cuda_graph::CudaGraphState;
 use pegainfer_frontend::engine::TokenLogprob;
 use pegainfer_kernels::ops::KIMI_K2_LOCAL_EXPERTS;
-use pegainfer_kernels::ops::KIMI_K2_MLA_KV_A_OUT;
 use pegainfer_kernels::ops::KIMI_K2_MLA_KV_LORA_RANK;
 use pegainfer_kernels::ops::KIMI_K2_MLA_Q_HEAD_DIM;
 use pegainfer_kernels::ops::KIMI_K2_MLA_QKV_A_OUT;
@@ -33,6 +32,7 @@ use pegainfer_kernels::ops::KIMI_O_PROJ_CUBLASLT_INPUT;
 use pegainfer_kernels::ops::KimiMarlinRouteWorkspace;
 use pegainfer_kernels::ops::KimiMarlinWna16Workspace;
 use pegainfer_kernels::ops::KimiMlaPagedKvLayout;
+use pegainfer_kernels::ops::KimiMlaSplitKv;
 use pegainfer_kernels::ops::ffi_status_detail;
 use pegainfer_kernels::ops::flashinfer_top1_row_states_bytes;
 use pegainfer_kernels::ops::kimi_flashinfer_batch_decode_mla_rt;
@@ -75,12 +75,10 @@ use crate::runner::affinity::KimiRankThreadPlacement;
 use crate::runner::affinity::pin_rank_worker_thread;
 pub(super) use crate::typed_scratch::KimiWorkerDecodeScratch;
 pub(super) use crate::typed_scratch::MARLIN_W13_OUT_DIM;
-use crate::weights::KimiGpuRawTensor;
 use crate::weights::KimiLayerWeightKindNames;
 use crate::weights::KimiLayerWeightNames;
 use crate::weights::KimiRankExpertMarlinWeights;
 use crate::weights::KimiRankGpuContext;
-use crate::weights::KimiRankGpuWeights;
 use crate::weights::KimiRankSlicedLoadPlan;
 use crate::weights::KimiRankWeightNames;
 use crate::weights::KimiRouterDeviceWeights;
@@ -89,7 +87,16 @@ use crate::weights::load_rank_sliced_weights_to_gpu;
 
 const KIMI_MARLIN_MAX_BLOCK_SIZE: usize = 64;
 const KIMI_DECODE_MAX_BATCH: usize = 64;
-const KIMI_DECODE_BATCH_BUCKETS: [usize; 7] = [1, 2, 4, 8, 16, 32, KIMI_DECODE_MAX_BATCH];
+/// Exact buckets for `1..=8` (the full TP1/DP8 per-rank range, so every DP8
+/// occupancy replays a CUDA graph with zero dummy MoE tokens), then power-of-two
+/// buckets above 8 for TP8/DP1.
+const KIMI_DECODE_BATCH_BUCKETS: [usize; 11] =
+    [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, KIMI_DECODE_MAX_BATCH];
+/// Split-KV decode geometry: a bucket keeps `KIMI_DECODE_KV_TILE_ROWS` CTA
+/// rows, so one request gets `rows / batch_size` tiles, and no tile reads fewer
+/// than `KIMI_DECODE_MIN_KV_TILE_TOKENS` tokens.
+const KIMI_DECODE_KV_TILE_ROWS: usize = 64;
+const KIMI_DECODE_MIN_KV_TILE_TOKENS: usize = 256;
 /// KV page granularity shared by the worker page tables and the scheduler's
 /// logical `BlockPool` (one kvbm block = one physical page).
 pub(crate) const KIMI_KV_PAGE_SIZE: usize = 16;
@@ -100,10 +107,10 @@ pub(crate) const KIMI_MAX_REQUEST_TOKENS: usize = 8192;
 /// Physical KV page assignments for one forward step.
 ///
 /// `pages`/`indptr` form a row-major CSR over the step's rows (prefill: one
-/// row for the target slot; decode: one row per active request, same order
-/// as `slots`). Page IDs index the rank's shared KV pool. `padding_page`
-/// backs idle slots and CUDA-graph padding rows — those rows write/read
-/// garbage on a page no live request owns, which is benign by construction.
+/// row for the target slot; decode: one row per batch row, in batch order).
+/// Page IDs index the rank's shared KV pool. `padding_page` backs idle rows
+/// and CUDA-graph padding rows — those rows write/read garbage on a page no
+/// live request owns, which is benign by construction.
 #[derive(Clone, Debug)]
 pub(crate) struct KimiKvStepPages {
     pages: Vec<i32>,
@@ -187,12 +194,17 @@ pub(super) struct KimiRankWeightLoadReport {
 pub(crate) struct KimiRowOptions {
     pub(crate) logprobs: Option<usize>,
     pub(crate) sampling: pegainfer_frontend::sampler::SamplingParams,
+    /// Tokens the request has already generated: the position a seeded row
+    /// draws at in its own random stream.
+    pub(crate) step: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct KimiOneTokenForwardReport {
     pub rank: usize,
-    pub batch_slot: usize,
+    /// The batch row this report covers: the decode row, or the prefill
+    /// request's page-table row.
+    pub batch_row: usize,
     pub input_token_id: u32,
     pub local_next_token_id: u32,
     pub local_next_token_global_id: u32,
@@ -203,7 +215,7 @@ pub(super) struct KimiOneTokenForwardReport {
     pub moe_layers_executed: usize,
     /// Exact log-softmax of the picked token plus the top-K, computed on the
     /// host from the full-vocab logits row. `Some` only when the request
-    /// asked for logprobs (`GenerateRequest::logprobs` is `Some`); the serving
+    /// asked for logprobs (`Request::logprobs` is `Some`); the serving
     /// path never pays for it.
     pub logprob: Option<TokenLogprob>,
 }
@@ -227,16 +239,15 @@ enum KimiRankCommand {
         decode_batch_size: usize,
         input_ids: Vec<u32>,
         cached_tokens: usize,
-        ep_max_seq_len: usize,
+        ep_recv_tokens: usize,
         kv_pages: KimiKvStepPages,
-        row: KimiRowOptions,
+        row: Option<KimiRowOptions>,
         seed: u64,
         resp: Sender<Result<KimiOneTokenForwardReport>>,
     },
     ForwardDecodeBatchNextTokens {
         token_ids: Vec<u32>,
         append_positions: Vec<usize>,
-        slots: Vec<usize>,
         decode_batch_size: usize,
         kv_pages: KimiKvStepPages,
         rows: Vec<KimiRowOptions>,
@@ -247,6 +258,13 @@ enum KimiRankCommand {
         unique_id: [u8; 128],
         num_ranks: usize,
         resp: Sender<Result<()>>,
+    },
+    ProbeFreeVram {
+        resp: Sender<Result<usize>>,
+    },
+    AllocateKvPool {
+        kv_pool_pages: usize,
+        resp: Sender<Result<usize>>,
     },
     Shutdown,
 }
@@ -268,7 +286,6 @@ impl KimiRankWorker {
         ctx: KimiRankGpuContext,
         collective_barrier: Arc<Barrier>,
         enable_cuda_graph: bool,
-        kv_pool_pages: usize,
     ) -> Result<Self> {
         ensure!(
             weight_names.rank == placement.rank,
@@ -301,7 +318,6 @@ impl KimiRankWorker {
                     local_dims,
                     collective_barrier,
                     enable_cuda_graph,
-                    kv_pool_pages,
                 ) {
                     Ok(state) => {
                         let _ = startup_tx.send(Ok(()));
@@ -371,6 +387,28 @@ impl KimiRankWorker {
         Ok(resp_rx)
     }
 
+    pub(super) fn probe_free_vram_async(&self) -> Result<Receiver<Result<usize>>> {
+        let (resp_tx, resp_rx) = bounded(1);
+        self.tx
+            .send(KimiRankCommand::ProbeFreeVram { resp: resp_tx })
+            .map_err(|_| anyhow::anyhow!("Kimi-K2 rank worker channel closed"))?;
+        Ok(resp_rx)
+    }
+
+    pub(super) fn allocate_kv_pool_async(
+        &self,
+        kv_pool_pages: usize,
+    ) -> Result<Receiver<Result<usize>>> {
+        let (resp_tx, resp_rx) = bounded(1);
+        self.tx
+            .send(KimiRankCommand::AllocateKvPool {
+                kv_pool_pages,
+                resp: resp_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("Kimi-K2 rank worker channel closed"))?;
+        Ok(resp_rx)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_prompt_next_token_async(
         &self,
@@ -378,9 +416,9 @@ impl KimiRankWorker {
         slot: usize,
         decode_batch_size: usize,
         cached_tokens: usize,
-        ep_max_seq_len: usize,
+        ep_recv_tokens: usize,
         kv_pages: KimiKvStepPages,
-        row: KimiRowOptions,
+        row: Option<KimiRowOptions>,
         seed: u64,
     ) -> Result<Receiver<Result<KimiOneTokenForwardReport>>> {
         let (resp_tx, resp_rx) = bounded(1);
@@ -390,7 +428,7 @@ impl KimiRankWorker {
                 decode_batch_size,
                 input_ids,
                 cached_tokens,
-                ep_max_seq_len,
+                ep_recv_tokens,
                 kv_pages,
                 row,
                 seed,
@@ -405,7 +443,6 @@ impl KimiRankWorker {
         &self,
         token_ids: Vec<u32>,
         append_positions: Vec<usize>,
-        slots: Vec<usize>,
         decode_batch_size: usize,
         kv_pages: KimiKvStepPages,
         rows: Vec<KimiRowOptions>,
@@ -416,7 +453,6 @@ impl KimiRankWorker {
             .send(KimiRankCommand::ForwardDecodeBatchNextTokens {
                 token_ids,
                 append_positions,
-                slots,
                 decode_batch_size,
                 kv_pages,
                 rows,
@@ -446,6 +482,23 @@ impl KimiRankWorker {
         Ok(resp_rx)
     }
 
+    /// Queue `Shutdown` without waiting for the worker thread to exit. Call on
+    /// every rank before joining when collective contexts (DeepEP) are live so
+    /// all ranks enter `ctx_destroy`'s NVLink barrier together.
+    pub(super) fn send_shutdown(&self) {
+        let _ = self.tx.send(KimiRankCommand::Shutdown);
+    }
+
+    pub(super) fn join_shutdown(&mut self) -> Result<()> {
+        let Some(handle) = self.handle.take() else {
+            return Ok(());
+        };
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("Kimi-K2 rank worker panicked"))?;
+        Ok(())
+    }
+
     pub(super) fn shutdown(&mut self) -> Result<()> {
         if self.handle.is_none() {
             return Ok(());
@@ -453,11 +506,7 @@ impl KimiRankWorker {
         self.tx
             .send(KimiRankCommand::Shutdown)
             .map_err(|_| anyhow::anyhow!("Kimi-K2 rank worker channel closed"))?;
-        let handle = self.handle.take().expect("Kimi rank handle must exist");
-        handle
-            .join()
-            .map_err(|_| anyhow::anyhow!("Kimi-K2 rank worker panicked"))?;
-        Ok(())
+        self.join_shutdown()
     }
 }
 
@@ -477,7 +526,6 @@ struct KimiRankThreadState {
     local_dims: crate::config::KimiLocalDims,
     collective_barrier: Arc<Barrier>,
     enable_cuda_graph: bool,
-    kv_pool_pages: usize,
     loaded: Option<KimiRankLoadedWeights>,
     deepep: Option<super::moe_deepep::KimiMoeDeepEpState>,
 }
@@ -495,9 +543,24 @@ impl OwnedRankComm {
 }
 
 struct KimiRankLoadedWeights {
-    gpu: KimiRankGpuWeights,
+    /// Only the identity of the loaded shard survives; the raw host-staged
+    /// `KimiRankGpuWeights` is consumed in place by the typed forward cache,
+    /// so it never sits resident next to the cache.
+    rank: usize,
+    /// YaRN `(cos, sin)` tables covering every absolute position one request
+    /// can reach, uploaded once and shared read-only by prefill and by the
+    /// CUDA graphs captured for decode.
+    rope_cos: CudaSlice<half::bf16>,
+    rope_sin: CudaSlice<half::bf16>,
     expert_kernels: KimiRankExpertMarlinWeights,
     one_token_cache: KimiOneTokenForwardCache,
+    /// Allocated by the second bring-up phase from measured free VRAM. Until
+    /// then every forward path fails closed instead of touching a pool that
+    /// does not exist.
+    kv_state: Option<KimiWorkerKvState>,
+}
+
+struct KimiWorkerKvState {
     kv_pool: KimiWorkerKvPool,
     decode_arenas: KimiWorkerDecodeArenas,
 }
@@ -622,17 +685,29 @@ struct KimiWorkerDecodeArena {
     page_table_capacity: usize,
     append_capacity: usize,
     layout: KimiMlaPagedKvLayout,
+    /// Split-KV geometry of this bucket: live batch row `r`'s tiles are packed
+    /// into rows `row_indptr[r]..row_indptr[r + 1]`, and the remaining rows
+    /// stay masked, so `kv_rows == batch_size * kv_tiles`.
+    kv_tiles: usize,
+    kv_rows: usize,
     page_indices_d: CudaSlice<i32>,
     page_indptr_d: CudaSlice<i32>,
     last_page_len_d: CudaSlice<i32>,
     batch_indices_d: CudaSlice<i32>,
     positions_d: CudaSlice<i32>,
-    request_indices_d: CudaSlice<i32>,
-    kv_tile_indices_d: CudaSlice<i32>,
-    kv_chunk_size_d: CudaSlice<i32>,
+    /// FlashInfer's `request_indices`: tile row → batch row.
+    row_batch_d: CudaSlice<i32>,
+    /// FlashInfer's `kv_tile_indices`: tile row → KV tile.
+    row_tiles_d: CudaSlice<i32>,
+    /// FlashInfer's `kv_chunk_size`: tile span, one value per step.
+    tile_tokens_d: CudaSlice<i32>,
+    /// FlashInfer's `o_indptr`: batch row → first tile row (merge window).
+    row_indptr_d: CudaSlice<i32>,
+    /// FlashInfer's `block_valid_mask`: row carries KV this step.
+    row_valid_d: CudaSlice<u8>,
+    partial_ckv_d: CudaSlice<half::bf16>,
+    partial_lse_d: CudaSlice<f32>,
     token_ids_d: CudaSlice<u32>,
-    cos_d: CudaSlice<half::bf16>,
-    sin_d: CudaSlice<half::bf16>,
     scratch: KimiWorkerDecodeScratch,
     logits: HiddenStates,
     graph: CudaGraphState,
@@ -671,7 +746,6 @@ fn bind_rank_thread(
     local_dims: crate::config::KimiLocalDims,
     collective_barrier: Arc<Barrier>,
     enable_cuda_graph: bool,
-    kv_pool_pages: usize,
 ) -> Result<KimiRankThreadState> {
     ctx.set_current()?;
     let decode_aux_ctx = ctx.auxiliary_device_context("decode aux")?;
@@ -711,7 +785,6 @@ fn bind_rank_thread(
         local_dims,
         collective_barrier,
         enable_cuda_graph,
-        kv_pool_pages,
         loaded: None,
         deepep: None,
     })
@@ -748,7 +821,7 @@ fn rank_worker_loop(rx: Receiver<KimiRankCommand>, mut state: KimiRankThreadStat
                 decode_batch_size,
                 input_ids,
                 cached_tokens,
-                ep_max_seq_len,
+                ep_recv_tokens,
                 kv_pages,
                 row,
                 seed,
@@ -759,7 +832,7 @@ fn rank_worker_loop(rx: Receiver<KimiRankCommand>, mut state: KimiRankThreadStat
                     decode_batch_size,
                     &input_ids,
                     cached_tokens,
-                    ep_max_seq_len,
+                    ep_recv_tokens,
                     &kv_pages,
                     row,
                     seed,
@@ -769,7 +842,6 @@ fn rank_worker_loop(rx: Receiver<KimiRankCommand>, mut state: KimiRankThreadStat
             KimiRankCommand::ForwardDecodeBatchNextTokens {
                 token_ids,
                 append_positions,
-                slots,
                 decode_batch_size,
                 kv_pages,
                 rows,
@@ -779,7 +851,6 @@ fn rank_worker_loop(rx: Receiver<KimiRankCommand>, mut state: KimiRankThreadStat
                 let result = state.forward_decode_batch_next_tokens(
                     &token_ids,
                     &append_positions,
-                    &slots,
                     decode_batch_size,
                     &kv_pages,
                     &rows,
@@ -793,6 +864,17 @@ fn rank_worker_loop(rx: Receiver<KimiRankCommand>, mut state: KimiRankThreadStat
                 resp,
             } => {
                 let result = state.enable_deepep(&unique_id, num_ranks);
+                let _ = resp.send(result);
+            }
+            KimiRankCommand::ProbeFreeVram { resp } => {
+                let result = state.probe_free_vram();
+                let _ = resp.send(result);
+            }
+            KimiRankCommand::AllocateKvPool {
+                kv_pool_pages,
+                resp,
+            } => {
+                let result = state.allocate_kv_pool(kv_pool_pages);
                 let _ = resp.send(result);
             }
             KimiRankCommand::Shutdown => break,
@@ -809,7 +891,17 @@ pub(super) use runtime::kimi_marlin_block_size;
 pub(super) use runtime::maybe_all_reduce_hidden_via_f32_in_place;
 pub(super) use runtime::reduce_scatter_f32_hidden_into;
 mod forward;
+mod prefill_buffers;
 mod state;
+// Prefill buffer sets the sibling `moe_nccl` / `moe_deepep` backends fill.
+// The split-KV plan is the single owner of decode tile geometry: the kernel
+// report builds its launch layout through it.
+#[cfg(feature = "kernel-report")]
+pub(crate) use cache::decode_kv_tiles;
+#[cfg(feature = "kernel-report")]
+pub(crate) use cache::plan_decode_kv_tiles;
+pub(super) use prefill_buffers::KimiPrefillDeepEpMoeBuffers;
+pub(super) use prefill_buffers::KimiPrefillNcclMoeBuffers;
 
 impl KimiRankWeightLoadReport {
     fn from_loaded_weights(
@@ -846,20 +938,26 @@ pub(super) fn build_placements(device_ordinals: &[usize]) -> Result<Vec<KimiK2Ra
 #[cfg(test)]
 mod tests {
     use super::KimiKvStepPages;
-    use super::cache::build_slot_page_table;
+    use super::cache::build_page_table;
+    use super::cache::decode_kv_tiles;
+    use super::cache::plan_decode_kv_tiles;
     use super::decode_batch_bucket;
 
     #[test]
-    fn decode_batch_bucket_rounds_up_to_power_of_two_buckets() {
+    fn decode_batch_bucket_matches_exact_small_and_power_of_two_large_buckets() {
         let cases = [
             (1, (0, 1)),
             (2, (1, 2)),
-            (3, (2, 4)),
-            (4, (2, 4)),
-            (5, (3, 8)),
-            (17, (5, 32)),
-            (33, (6, 64)),
-            (64, (6, 64)),
+            (3, (2, 3)),
+            (4, (3, 4)),
+            (5, (4, 5)),
+            (6, (5, 6)),
+            (7, (6, 7)),
+            (8, (7, 8)),
+            (9, (8, 16)),
+            (17, (9, 32)),
+            (33, (10, 64)),
+            (64, (10, 64)),
         ];
         for (requested, expected) in cases {
             assert_eq!(decode_batch_bucket(requested).unwrap(), expected);
@@ -873,43 +971,162 @@ mod tests {
     }
 
     #[test]
-    fn slot_page_table_scatters_rows_and_pads_idle_slots() {
-        // Row 0 → slot 2 with 26 KV tokens (2 pool pages); row 1 → slot 0
-        // with 1 token. Slots 1 and 3 are idle → padding page 7.
+    fn page_table_scatters_rows_and_pads_idle_rows() {
+        // Row 0 holds 26 KV tokens (2 pool pages), row 1 holds 1 token.
+        // Rows 2 and 3 are idle → padding page 7.
         let kv_pages = KimiKvStepPages::new(vec![vec![40, 41], vec![9]], 7);
         let (page_indices, page_indptr, last_page_len) =
-            build_slot_page_table(4, 16, &kv_pages, &[2, 0], &[26, 1]).unwrap();
-        assert_eq!(page_indices, vec![9, 7, 40, 41, 7]);
-        assert_eq!(page_indptr, vec![0, 1, 2, 4, 5]);
-        assert_eq!(last_page_len, vec![1, 1, 10, 1]);
+            build_page_table(4, 16, &kv_pages, |row| row, &[26, 1]).unwrap();
+        assert_eq!(page_indices, vec![40, 41, 9, 7, 7]);
+        assert_eq!(page_indptr, vec![0, 2, 3, 4, 5]);
+        assert_eq!(last_page_len, vec![10, 1, 1, 1]);
     }
 
     #[test]
-    fn slot_page_table_last_page_len_tracks_page_boundary() {
+    fn page_table_routes_rows_through_the_table_row_closure() {
+        // Prefill still places its one request at an arena row of its own
+        // choosing; the CSR row order stays the caller's.
+        let kv_pages = KimiKvStepPages::single(vec![5], 7);
+        let (page_indices, page_indptr, last_page_len) =
+            build_page_table(3, 16, &kv_pages, |_| 2, &[3]).unwrap();
+        assert_eq!(page_indices, vec![7, 7, 5]);
+        assert_eq!(page_indptr, vec![0, 1, 2, 3]);
+        assert_eq!(last_page_len, vec![1, 1, 3]);
+    }
+
+    #[test]
+    fn page_table_last_page_len_tracks_page_boundary() {
         // 16 tokens fill one page exactly; 17 spill one token into a second.
         let full = KimiKvStepPages::single(vec![3], 0);
-        let (_, _, last_page_len) = build_slot_page_table(1, 16, &full, &[0], &[16]).unwrap();
+        let (_, _, last_page_len) = build_page_table(1, 16, &full, |row| row, &[16]).unwrap();
         assert_eq!(last_page_len, vec![16]);
 
         let spill = KimiKvStepPages::single(vec![3, 4], 0);
-        let (_, _, last_page_len) = build_slot_page_table(1, 16, &spill, &[0], &[17]).unwrap();
+        let (_, _, last_page_len) = build_page_table(1, 16, &spill, |row| row, &[17]).unwrap();
         assert_eq!(last_page_len, vec![1]);
     }
 
     #[test]
-    fn slot_page_table_rejects_page_count_mismatch() {
+    fn page_table_rejects_page_count_mismatch() {
         // 26 tokens need 2 pages; offering 1 or 3 must fail loudly — the
         // scheduler's block accounting and the kernel view must agree.
         let short = KimiKvStepPages::single(vec![40], 0);
-        assert!(build_slot_page_table(2, 16, &short, &[0], &[26]).is_err());
+        assert!(build_page_table(2, 16, &short, |row| row, &[26]).is_err());
         let long = KimiKvStepPages::single(vec![40, 41, 42], 0);
-        assert!(build_slot_page_table(2, 16, &long, &[0], &[26]).is_err());
+        assert!(build_page_table(2, 16, &long, |row| row, &[26]).is_err());
     }
 
     #[test]
-    fn slot_page_table_rejects_out_of_range_slot_and_row_mismatch() {
-        let kv_pages = KimiKvStepPages::single(vec![1], 0);
-        assert!(build_slot_page_table(2, 16, &kv_pages, &[2], &[1]).is_err());
-        assert!(build_slot_page_table(2, 16, &kv_pages, &[0, 1], &[1, 1]).is_err());
+    fn page_table_rejects_out_of_range_and_repeated_rows() {
+        let kv_pages = KimiKvStepPages::new(vec![vec![1], vec![2]], 0);
+        assert!(build_page_table(2, 16, &kv_pages, |_| 2, &[1]).is_err());
+        assert!(build_page_table(2, 16, &kv_pages, |row| row, &[1, 1, 1]).is_err());
+        assert!(build_page_table(2, 16, &kv_pages, |_| 0, &[1, 1]).is_err());
+    }
+
+    #[test]
+    fn decode_page_table_capacity_covers_shared_long_prefixes() {
+        // Three active rows sharing 447 prefix pages plus unique suffix pages
+        // produce 1349 CSR entries, exceeding a 1239-page physical pool while
+        // fitting comfortably inside the per-row worst-case CSR capacity.
+        let batch_size = 3;
+        let capacity =
+            super::cache::decode_page_table_capacity(batch_size, super::KIMI_KV_PAGE_SIZE).unwrap();
+        let shared: Vec<i32> = (1..=447).collect();
+        let mut row0 = shared.clone();
+        row0.extend([448, 449, 450]);
+        let mut row1 = shared.clone();
+        row1.extend([451, 452, 453]);
+        let mut row2 = shared;
+        row2.extend([454, 455]);
+        let kv_pages = KimiKvStepPages::new(vec![row0, row1, row2], 0);
+        let (page_indices, _, _) = build_page_table(
+            batch_size,
+            super::KIMI_KV_PAGE_SIZE,
+            &kv_pages,
+            |row| row,
+            &[450 * 16, 450 * 16, 449 * 16],
+        )
+        .unwrap();
+        assert_eq!(page_indices.len(), 1349);
+        assert!(page_indices.len() <= capacity);
+        assert_eq!(capacity, batch_size * 512);
+    }
+
+    #[test]
+    fn decode_kv_tiles_bounds_every_bucket_within_64_rows() {
+        // Each bucket trades rows for tiles while keeping `batch * tiles <= 64`.
+        for (batch, tiles) in [
+            (1, 64),
+            (2, 32),
+            (3, 21),
+            (4, 16),
+            (5, 12),
+            (6, 10),
+            (7, 9),
+            (8, 8),
+            (16, 4),
+            (32, 2),
+            (64, 1),
+        ] {
+            assert_eq!(decode_kv_tiles(batch), tiles, "bucket {batch}");
+        }
+    }
+
+    #[test]
+    fn decode_tile_plan_packs_the_short_row_after_the_long_one() {
+        // The longest row sets the chunk (3000 / 4 = 750). Row 0's single
+        // 10-token tile takes row 0 and row 1's four tiles follow at 1..5, so
+        // each batch row's merge window holds exactly its own tiles with no
+        // masked row in between.
+        let plan = plan_decode_kv_tiles(2, 4, &[10, 3000]).unwrap();
+        assert_eq!(plan.tile_tokens, 750);
+        assert_eq!(plan.row_indptr, vec![0, 1, 5]);
+        assert_eq!(plan.row_tiles, vec![0, 0, 1, 2, 3, 0, 0, 0]);
+        assert_eq!(plan.row_batch, vec![0, 1, 1, 1, 1, 0, 0, 0]);
+        assert_eq!(plan.row_valid, vec![1, 1, 1, 1, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn decode_tile_plan_packs_live_tiles_in_row_order() {
+        // Row 0 is shorter than row 1, so row 1's tiles must not be placed at a
+        // row-derived offset with a hole in between.
+        let plan = plan_decode_kv_tiles(2, 2, &[300, 900]).unwrap();
+        assert_eq!(plan.tile_tokens, 450);
+        assert_eq!(plan.row_indptr, vec![0, 1, 3]);
+        assert_eq!(plan.row_tiles, vec![0, 0, 1, 0]);
+        assert_eq!(plan.row_batch, vec![0, 1, 1, 0]);
+        assert_eq!(plan.row_valid, vec![1, 1, 1, 0]);
+    }
+
+    #[test]
+    fn decode_tile_plan_keeps_a_short_kv_on_one_tile() {
+        // 256 tokens is the floor chunk, so a 200-token request cannot fan out.
+        let plan = plan_decode_kv_tiles(1, 8, &[200]).unwrap();
+        assert_eq!(plan.tile_tokens, 256);
+        assert_eq!(plan.row_indptr, vec![0, 1]);
+        assert_eq!(plan.row_valid, vec![1, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn decode_tile_plan_pads_idle_rows_without_kv() {
+        // One live batch row in a four-row bucket: the rest of the rows launch
+        // with no KV and their merge windows stay empty.
+        let plan = plan_decode_kv_tiles(4, 2, &[900]).unwrap();
+        assert_eq!(plan.tile_tokens, 450);
+        assert_eq!(plan.row_indptr, vec![0, 2, 2, 2, 2]);
+        assert_eq!(plan.row_valid, vec![1, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(plan.row_tiles[0..2], [0, 1]);
+        assert_eq!(plan.row_batch[0], 0);
+        assert_eq!(plan.row_batch[1], 0);
+        assert!(plan.row_batch[2..].iter().all(|row| *row == 0));
+    }
+
+    #[test]
+    fn decode_tile_plan_rejects_input_mismatches() {
+        assert!(plan_decode_kv_tiles(0, 4, &[]).is_err());
+        assert!(plan_decode_kv_tiles(2, 4, &[1, 1, 1]).is_err());
+        assert!(plan_decode_kv_tiles(2, 0, &[1]).is_err());
+        assert!(plan_decode_kv_tiles(2, 4, &[0]).is_err());
     }
 }

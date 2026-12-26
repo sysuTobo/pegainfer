@@ -8,7 +8,6 @@ mod deepseek_v2_lite;
 mod dflash2;
 mod dflash2_conv;
 mod draft_kv;
-pub use draft_kv::draft_kv_gather_into;
 pub use draft_kv::draft_kv_scatter_into;
 mod speculative_sampling;
 pub use speculative_sampling::SparseVerifyRequest;
@@ -62,6 +61,7 @@ pub use attention::dflash_qk_norm_rope_into;
 pub use attention::eagle3_rope_into;
 pub use attention::paged_attention_batch_decode_into;
 pub use attention::paged_attention_batch_decode_split_kv_into;
+pub use attention::paged_prefill_noncausal_split_into;
 pub use attention::prefill_attention_paged_into;
 pub use attention::qk_norm_rope_batch_decode_into;
 pub use attention::single_decode_nhd_into;
@@ -220,6 +220,7 @@ pub use linear::pin_served;
 pub use linear::reset_numeric_policy_counters;
 pub use linear::set_n1_matvec;
 pub use linear::set_numeric_policy;
+pub use linear::uses_matvec_for_aligned_projection;
 pub use lora::LoraDecodeGroupedProjection;
 pub use lora::lora_decode_fused_delta_group3_into;
 pub use lora::lora_decode_fused_delta_into;
@@ -292,6 +293,8 @@ pub use qwen35::GDN_AOT_KEY_HEAD_DIM;
 pub use qwen35::GDN_AOT_VALUE_HEAD_DIM;
 #[cfg(feature = "qwen35")]
 pub use qwen35::GdrChunkwiseScratch35;
+#[cfg(feature = "qwen35")]
+pub use qwen35::Hd256Prefill;
 #[cfg(feature = "qwen35")]
 pub use qwen35::LINEAR_CONV_MAX_KERNEL_DIM;
 #[cfg(feature = "qwen35")]

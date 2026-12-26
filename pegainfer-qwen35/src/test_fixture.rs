@@ -9,7 +9,7 @@ use pegainfer_frontend::model_line::ModelLine;
 use pegainfer_frontend::model_line::parse_for_line;
 
 use crate::Qwen35DecodeOverlap;
-use crate::Qwen35SchedulerPolicy;
+use crate::StepPolicy;
 pub(crate) use crate::test_fixture_common::EngineHarness;
 pub(crate) use crate::test_fixture_common::RequestGuard;
 pub(crate) use crate::test_fixture_common::load_tokenizer;
@@ -58,7 +58,6 @@ impl GdnAcceptance {
         model_path: &str,
         max_batch: usize,
         max_prefill_tokens: usize,
-        policy: Qwen35SchedulerPolicy,
         overlap: Qwen35DecodeOverlap,
     ) -> Result<Qwen35Model> {
         let backend = match self {
@@ -69,11 +68,8 @@ impl GdnAcceptance {
             Qwen35DecodeOverlap::Off => "off",
             Qwen35DecodeOverlap::SharedSm => "stream",
         };
-        let scheduler_policy = match policy {
-            Qwen35SchedulerPolicy::Off => "off",
-            Qwen35SchedulerPolicy::Auto => "auto",
-        };
-        let max_batch = max_batch.to_string();
+        let decode_width = max_batch.to_string();
+        let max_resident = max_batch.to_string();
         let max_prefill_tokens = max_prefill_tokens.to_string();
         let (shared, matches, provided) = parse_for_line(
             &crate::model_line::MODEL_LINE,
@@ -81,16 +77,16 @@ impl GdnAcceptance {
                 "pegainfer",
                 "--model-path",
                 model_path,
-                "--max-batch",
-                &max_batch,
+                "--decode-width",
+                &decode_width,
+                "--max-resident",
+                &max_resident,
                 "--max-prefill-tokens",
                 &max_prefill_tokens,
                 "--decode-overlap",
                 overlap,
                 "--qwen35-gdn-backend",
                 backend,
-                "--qwen35-scheduler-policy",
-                scheduler_policy,
             ],
         )?;
         let path = std::path::Path::new(model_path);
@@ -118,8 +114,11 @@ impl GdnAcceptance {
                 gdn_backend: options.gdn_backend,
                 tensor_parallel: None,
                 prefix_snapshot_bytes: 0,
+                offload_staging_slots: 0,
             },
-            options.max_batch,
+            options.decode_width,
+            options.max_resident,
+            options.max_model_len,
         )?;
         self.validate_model(&model)?;
         Ok(model)
@@ -155,18 +154,18 @@ impl GdnAcceptance {
         model_path: &str,
         max_batch: usize,
         max_prefill_tokens: usize,
-        policy: Qwen35SchedulerPolicy,
         overlap: Qwen35DecodeOverlap,
     ) -> Result<Engine> {
         // The identity-checked model is the one moved into the real scheduler.
-        let model = self.load_model(model_path, max_batch, max_prefill_tokens, policy, overlap)?;
-        crate::scheduler::start_with_capacity_and_policy(
+        let model = self.load_model(model_path, max_batch, max_prefill_tokens, overlap)?;
+        crate::scheduler::start_with_capacity_and_overlap(
             model,
             42,
-            max_batch,
             max_prefill_tokens,
-            policy,
             overlap,
+            StepPolicy::Fixed,
+            None,
+            0,
         )
     }
 }

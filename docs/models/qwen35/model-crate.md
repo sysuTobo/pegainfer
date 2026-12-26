@@ -2,17 +2,17 @@
 
 > **TL;DR:** `pegainfer-qwen35` owns the hybrid model runtime and scheduler; the server launches it through the shared step-contract `Engine`. Qwen3.8 uses the same model line.
 >
-> **Last touched:** 2026-10
+> **Last touched:** 2026-11
 
 ## Ownership and entry points
 
 The crate owns config and weight loading, recurrent/conv state, paged KV,
-prefill/decode/unified execution, scheduler policy, TP workers and model-local
+prefill/decode/unified execution, step planning, TP workers and model-local
 tests. Shared CUDA wrappers and kernel builds remain in `pegainfer-core` and
 `pegainfer-kernels`; HTTP and the engine contract belong to
 `pegainfer-frontend`.
 
-`start_engine*` and `launch_with_options_policy_and_overlap` return
+`start_engine*` and `launch_with_options` return
 `Result<Engine>`. `Qwen35Line::launch` returns `LaunchedEngine::Stepped`,
 exposing one logical scheduler for either a single GPU or a TP replica.
 `EngineInfo` carries the servable context limit and logical KV capacity.
