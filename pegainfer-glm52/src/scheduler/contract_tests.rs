@@ -360,6 +360,7 @@ fn admission_rejects_a_front_the_pool_could_never_hold() {
         false,
         false,
         &mut pending_resets,
+        None,
     )
     .expect("a permanent denial is not an admission error");
 
