@@ -5,12 +5,13 @@
 //! the target's page ids turns a hit into a gather instead of a cold start,
 //! which is what lets DSpark and prefix caching coexist.
 //!
-//! The draft row is `5 layers x 2 x 4096 bf16 = 81,920 B/token`, versus a
-//! 656 B/token MLA target row (~125x), so this pool can never mirror the target
-//! pool. It is bounded by a startup budget (a fraction of the KV-eligible VRAM
-//! by default, `GLM52_DSPARK_DRAFT_POOL_BYTES` to pin it); blocks that do not
-//! fit are simply not tagged, and a hit whose blocks are untagged keeps its
-//! target KV and plain-decodes.
+//! The draft row is `5 layers x 2 x 4096 bf16 = 81,920 B/token`, so a draft page
+//! is about 1.5x the target page across all its layers and mirroring the target
+//! pool would more than halve it. The pool is off unless a startup budget funds
+//! it (`GLM52_DSPARK_DRAFT_POOL_RATIO` for a fraction of the KV-eligible VRAM,
+//! `GLM52_DSPARK_DRAFT_POOL_BYTES` to pin it); blocks that do not fit are simply
+//! not tagged, and a hit whose blocks are untagged keeps its target KV and
+//! plain-decodes.
 
 use anyhow::Result;
 use anyhow::ensure;
@@ -32,8 +33,6 @@ pub(crate) const DRAFT_BYTES_PER_TOKEN: usize =
 
 pub(crate) const DRAFT_BYTES_PER_BLOCK: usize = DRAFT_BYTES_PER_TOKEN * DRAFT_POOL_PAGE;
 
-/// Default share of the KV-eligible VRAM the draft pool may take.
-pub(crate) const DRAFT_POOL_DEFAULT_RATIO: f64 = 0.10;
 const DRAFT_POOL_MAX_RATIO: f64 = 0.5;
 
 pub(crate) const ENV_RATIO: &str = "GLM52_DSPARK_DRAFT_POOL_RATIO";
@@ -42,29 +41,33 @@ pub(crate) const ENV_BYTES: &str = "GLM52_DSPARK_DRAFT_POOL_BYTES";
 /// Resolve the draft-pool byte budget from the startup knobs. `pool_base_bytes`
 /// is the VRAM the KV pool and its arenas may use; the draft pool is carved out
 /// of it before the context cap is derived, so enabling persistence always
-/// costs context (never silent overcommit).
+/// costs context (never silent overcommit). With neither knob set the budget is
+/// zero and the pool stays off.
 pub(crate) fn resolve_budget_bytes(pool_base_bytes: usize) -> Result<usize> {
-    let ratio = match std::env::var_os(ENV_RATIO) {
-        None => DRAFT_POOL_DEFAULT_RATIO,
-        Some(raw) => {
-            let raw = raw.to_string_lossy();
-            match raw.trim().parse::<f64>() {
-                Ok(value) if (0.0..=DRAFT_POOL_MAX_RATIO).contains(&value) => value,
-                _ => anyhow::bail!(
-                    "{ENV_RATIO}={raw:?} not recognized (a fraction, 0 <= N <= {DRAFT_POOL_MAX_RATIO})"
-                ),
-            }
-        }
+    let knob = |name| std::env::var_os(name).map(|raw| raw.to_string_lossy().into_owned());
+    budget_bytes(
+        pool_base_bytes,
+        knob(ENV_RATIO).as_deref(),
+        knob(ENV_BYTES).as_deref(),
+    )
+}
+
+fn budget_bytes(pool_base_bytes: usize, ratio: Option<&str>, bytes: Option<&str>) -> Result<usize> {
+    let ratio = match ratio {
+        None => 0.0,
+        Some(raw) => match raw.trim().parse::<f64>() {
+            Ok(value) if (0.0..=DRAFT_POOL_MAX_RATIO).contains(&value) => value,
+            _ => anyhow::bail!(
+                "{ENV_RATIO}={raw:?} not recognized (a fraction, 0 <= N <= {DRAFT_POOL_MAX_RATIO})"
+            ),
+        },
     };
-    let budget = match std::env::var_os(ENV_BYTES) {
+    let budget = match bytes {
         None => (pool_base_bytes as f64 * ratio) as usize,
-        Some(raw) => {
-            let raw = raw.to_string_lossy();
-            match raw.trim().parse::<usize>() {
-                Ok(value) => value,
-                Err(_) => anyhow::bail!("{ENV_BYTES}={raw:?} not recognized (bytes, N >= 0)"),
-            }
-        }
+        Some(raw) => match raw.trim().parse::<usize>() {
+            Ok(value) => value,
+            Err(_) => anyhow::bail!("{ENV_BYTES}={raw:?} not recognized (bytes, N >= 0)"),
+        },
     };
     Ok(budget)
 }
@@ -145,6 +148,15 @@ mod tests {
         // 5 layers x (K+V) x 4096 x bf16.
         assert_eq!(DRAFT_BYTES_PER_TOKEN, 81_920);
         assert_eq!(DRAFT_BYTES_PER_BLOCK, 81_920 * 64);
+    }
+
+    #[test]
+    fn only_an_explicit_knob_funds_the_pool() {
+        assert_eq!(budget_bytes(1000, None, None).unwrap(), 0);
+        assert_eq!(budget_bytes(1000, Some("0.25"), None).unwrap(), 250);
+        assert_eq!(budget_bytes(1000, None, Some("700")).unwrap(), 700);
+        assert_eq!(budget_bytes(1000, Some("0.25"), Some("700")).unwrap(), 700);
+        assert!(budget_bytes(1000, Some("0.6"), None).is_err());
     }
 
     #[test]

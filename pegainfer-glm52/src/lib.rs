@@ -881,8 +881,7 @@ fn start_engine(
         .checked_add(deepgemm_vram_charge_bytes)
         .context("GLM5.2 post-weight VRAM charge overflow")?;
     // An explicitly armed draft-pool knob without a DSpark drafter is a
-    // misconfiguration, not a silent no-op (the default ratio only applies
-    // when DSpark is on).
+    // misconfiguration, not a silent no-op.
     if !drafter.is_dspark()
         && (std::env::var_os(crate::dspark_pool::ENV_BYTES).is_some()
             || std::env::var_os(crate::dspark_pool::ENV_RATIO).is_some())
@@ -1913,26 +1912,19 @@ mod max_model_len_tests {
         );
     }
 
-    /// `--no-prefix-cache` never allocates the draft pool, so it must not pay
-    /// for it: the derived cap stays at the no-pool value and the budget the
-    /// launch charges is zero.
+    /// A DSpark launch that sets no pool knob must keep the context cap it had
+    /// before the pool existed.
     #[test]
-    fn no_prefix_cache_does_not_charge_the_draft_pool() {
+    fn dspark_without_a_pool_knob_does_not_charge_the_draft_pool() {
         let free = free_for(50_048, &Glm52Drafter::None, 0);
         let dspark_drafter = Glm52Drafter::Dspark(PathBuf::from("draft"));
-        let pooled = derive_max_model_len(None, free, &dspark_drafter, 0, false, false, TEST_TOPO)
-            .expect("derive");
-        assert!(
-            pooled.draft_pool_bytes > 0,
-            "the default ratio funds the pool"
-        );
+        let unfunded =
+            derive_max_model_len(None, free, &dspark_drafter, 0, false, false, TEST_TOPO)
+                .expect("derive");
         let no_cache = derive_max_model_len(None, free, &dspark_drafter, 0, false, true, TEST_TOPO)
             .expect("derive");
-        assert_eq!(no_cache.draft_pool_bytes, 0);
-        assert!(
-            no_cache.max_model_len > pooled.max_model_len,
-            "--no-prefix-cache must derive the cap without the pool carve-out"
-        );
+        assert_eq!(unfunded.draft_pool_bytes, 0);
+        assert_eq!(unfunded.max_model_len, no_cache.max_model_len);
     }
 
     #[test]
